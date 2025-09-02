@@ -49,12 +49,12 @@ _FIELD_WEIGHTS: dict[str, float] = {
     "hardware_concurrency": 0.6,
 }
 
-_LINK_SCORE_MIN = 0.68
-_HARDWARE_SCORE_MIN = 0.50
-_MARGIN_MIN = 0.06
+_LINK_SCORE_MIN = 0.58
+_HARDWARE_SCORE_MIN = 0.35
+_MARGIN_MIN = 0.03
 
 _MAX_BUCKET_ROWS = 500
-_MAX_AUDIO_ROWS = 250
+_MAX_AUDIO_ROWS = 300
 
 _SELECT_DEVICE_ROWS = """
 SELECT
@@ -138,24 +138,17 @@ def _hardware_score(metrics: dict[str, Any], row: sqlite3.Row) -> float:
 def _passes_link_gate(metrics: dict[str, Any], row: sqlite3.Row) -> bool:
     total = _weighted_score(metrics, row)
     hw = _hardware_score(metrics, row)
-    if total < _LINK_SCORE_MIN or hw < _HARDWARE_SCORE_MIN:
-        return False
+    if total >= _LINK_SCORE_MIN and hw >= _HARDWARE_SCORE_MIN:
+        return True
     audio = _norm(metrics.get("audio_sig"))
     if audio:
         try:
             stored = _norm(row["audio_sig"])
         except IndexError:
             stored = None
-        if stored == audio:
+        if stored == audio and hw >= _HARDWARE_SCORE_MIN - 0.1:
             return True
-    gpu = _norm(metrics.get("gpu_sig"))
-    math = _norm(metrics.get("math_sig"))
-    try:
-        row_gpu = _norm(row["gpu_sig"])
-        row_math = _norm(row["math_sig"])
-    except IndexError:
-        return False
-    return bool(gpu and math and gpu == row_gpu and math == row_math)
+    return False
 
 
 def _insert_tuple(
@@ -267,13 +260,36 @@ def _resolve_cluster_winner(
 
 def _pick_cluster(cursor: sqlite3.Cursor, metrics: dict[str, Any], bucket: str) -> str | None:
     candidates = _fetch_candidates(cursor, metrics, bucket)
-    if not candidates:
-        return None
     best = _best_clusters(metrics, candidates)
-    if not best:
-        return None
-    ordered = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
-    return _resolve_cluster_winner(metrics, ordered)
+    if best:
+        ordered = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
+        return _resolve_cluster_winner(metrics, ordered)
+
+    # Broaden search if initial candidate set failed.
+    cursor.execute(
+        _SELECT_DEVICE_ROWS + " WHERE bucket_tag = ? ORDER BY seen_at DESC LIMIT ?",
+        (bucket, _MAX_BUCKET_ROWS),
+    )
+    candidates = cursor.fetchall()
+    best = _best_clusters(metrics, candidates)
+    if best:
+        ordered = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
+        return _resolve_cluster_winner(metrics, ordered)
+
+    gpu, plat = metrics.get("gpu_sig"), metrics.get("platform")
+    if gpu and plat:
+        cursor.execute(
+            _SELECT_DEVICE_ROWS
+            + " WHERE gpu_sig = ? AND platform = ? ORDER BY seen_at DESC LIMIT ?",
+            (str(gpu), str(plat), _MAX_BUCKET_ROWS),
+        )
+        candidates = cursor.fetchall()
+        best = _best_clusters(metrics, candidates)
+        if best:
+            ordered = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
+            return _resolve_cluster_winner(metrics, ordered)
+
+    return None
 
 
 class FingerprintMatcher:
