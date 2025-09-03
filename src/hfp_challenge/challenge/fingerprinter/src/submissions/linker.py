@@ -1,391 +1,348 @@
+import json
 import logging
 import sqlite3
 from typing import Any
 
-from .hashing import hash_payload, hash_keys
+from .hashing import hash_keys
 
 logger = logging.getLogger(__name__)
 
-ANCHOR_KEYS = [
+# Hardware anchors used for identity (volatile session fields excluded).
+_IDENTITY_KEYS = [
+    "audio_sig",
+    "gpu_sig",
+    "math_sig",
+    "feature_sig",
+    "fonts_sig",
+    "screen_frame_sig",
+    "vendor_flavors_sig",
     "platform",
-    "max_touch_points",
-    "screen_resolution",
+    "screen_res",
     "color_depth",
-    "math_signature",
-    "features_hash",
+    "vendor",
+    "max_touch_points",
+    "device_memory",
+    "hardware_concurrency",
 ]
 
-MATCH_WEIGHTS: dict[str, float] = {
-    "platform": 3.0,
-    "max_touch_points": 2.5,
-    "screen_resolution": 8.0,
-    "device_memory": 2.0,
-    "color_depth": 1.5,
-    "color_gamut": 1.0,
-    "vendor": 2.0,
-    "math_signature": 2.5,
-    "features_hash": 3.5,
-    "gpu_renderer": 4.0,
-    "fonts": 3.5,
-    "hardware_concurrency": 2.0,
-    "resistance_engine": 1.5,
-    "plugins_count": 1.5,
-    "os_cpu": 1.0,
-    "screen_frame": 3.0,
-    "vendor_flavors": 3.0,
-    "font_preferences": 2.5,
-    "languages": 3.5,
-    "audio_hash": 5.0,
-    "canvas_geometry": 1.5,
-    "timezone": 2.0,
+_HARDWARE_KEYS = ("audio_sig", "gpu_sig", "math_sig", "feature_sig")
+_BUCKET_KEYS = ["audio_sig", "gpu_sig", "math_sig"]
+_BUCKET_LEN = 18
+_CORE_LEN = 64
+_CLUSTER_LEN = 56
+
+# Per-field weights for tiered similarity (weave-style strand matching).
+_FIELD_WEIGHTS: dict[str, float] = {
+    "audio_sig": 5.0,
+    "gpu_sig": 4.5,
+    "math_sig": 3.5,
+    "feature_sig": 3.0,
+    "screen_frame_sig": 2.5,
+    "fonts_sig": 2.0,
+    "vendor_flavors_sig": 1.8,
+    "platform": 1.2,
+    "screen_res": 1.0,
+    "color_depth": 0.8,
+    "vendor": 0.8,
+    "max_touch_points": 0.7,
+    "device_memory": 0.6,
+    "hardware_concurrency": 0.6,
 }
 
-HARD_KEYS = frozenset({"platform", "max_touch_points"})
-SINGLE_THRESHOLD = 0.87
-AMBIGUITY_MARGIN = 0.025
-MAX_HARD_MISS = 1
-MIN_COMPARABLE = 10.0
+_LINK_SCORE_MIN = 0.68
+_HARDWARE_SCORE_MIN = 0.50
+_MARGIN_MIN = 0.06
 
-_SIM_KEYS = list(MATCH_WEIGHTS.keys())
+_MAX_BUCKET_ROWS = 500
+_MAX_AUDIO_ROWS = 250
 
-_COLS = (
-    "id, fingerprint, strict_fingerprint, "
-    "anchor_fingerprint, "
-    "platform, max_touch_points, screen_resolution, "
-    "device_memory, color_depth, color_gamut, vendor, "
-    "math_signature, features_hash, gpu_renderer, "
-    "fonts, hardware_concurrency, resistance_engine, "
-    "plugins_count, os_cpu, screen_frame, "
-    "vendor_flavors, font_preferences, languages, "
-    "audio_hash, canvas_geometry, timezone, "
-    "created_at, last_seen"
-)
+_SELECT_DEVICE_ROWS = """
+SELECT
+    rec_id, cluster_id, exact_sig, bucket_tag, token_blob,
+    platform, screen_res, color_depth, audio_sig, gpu_sig,
+    math_sig, feature_sig, vendor, max_touch_points, seen_at, first_at
+FROM device_signatures
+"""
 
-_INSERT_SQL = """INSERT INTO fingerprints (
-    fingerprint, strict_fingerprint, anchor_fingerprint,
-    architecture, audio_hash, canvas_geometry,
-    canvas_text, canvas_winding, color_depth,
-    color_gamut, contrast, cookies_enabled,
-    cpu_class, device_memory, fonts,
-    font_preferences, forced_colors,
-    hardware_concurrency, hdr, indexed_db,
-    inverted_colors, languages, local_storage,
-    math_signature, monochrome, open_database,
-    os_cpu, pdf_viewer_enabled, platform,
-    plugins_count, reduced_motion, screen_frame,
-    screen_resolution, session_storage, timezone,
-    max_touch_points, vendor, vendor_flavors,
-    gpu_renderer, gpu_vendor, browser_name,
-    browser_version, features_hash, resistance_engine
+_INSERT_DEVICE_ROW = """
+INSERT INTO device_signatures (
+    cluster_id, exact_sig, bucket_tag, token_blob,
+    platform, screen_res, color_depth, audio_sig, gpu_sig,
+    math_sig, feature_sig, vendor, max_touch_points,
+    vendor_flavors_sig, fonts_sig, screen_frame_sig,
+    languages, timezone, device_memory, hardware_concurrency,
+    plugins_count, color_gamut, canvas_geometry, os_cpu,
+    font_preferences
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-)"""
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?, ?
+)
+"""
 
 
-def _similarity(
-    candidate: dict[str, Any],
-    incoming: dict[str, Any],
-) -> tuple[float, float, int]:
-    matched = 0.0
+def _norm(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
+def _core_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {k: metrics[k] for k in _IDENTITY_KEYS if metrics.get(k) is not None}
+
+
+def _strand_tokens(metrics: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    for field, weight in _FIELD_WEIGHTS.items():
+        norm = _norm(metrics.get(field))
+        if norm:
+            tokens.add(f"W{int(weight * 10)}:{field}={norm}")
+    return tokens
+
+
+def _weighted_score(metrics: dict[str, Any], row: sqlite3.Row) -> float:
     total = 0.0
-    hard_miss = 0
-
-    for key, weight in MATCH_WEIGHTS.items():
-        c_val = candidate.get(key)
-        i_val = incoming.get(key)
-        if c_val in (None, "") or i_val in (None, ""):
+    matched = 0.0
+    for field, weight in _FIELD_WEIGHTS.items():
+        left = _norm(metrics.get(field))
+        try:
+            right = _norm(row[field])
+        except IndexError:
+            right = None
+        if left is None and right is None:
             continue
         total += weight
-        if str(c_val) == str(i_val):
+        if left is not None and left == right:
             matched += weight
-        elif key in HARD_KEYS:
-            hard_miss += 1
-
-    if total == 0:
-        return 0.0, 0.0, hard_miss
-    return matched / total, total, hard_miss
+    return matched / total if total else 0.0
 
 
-def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
-    keys = row.keys()
-    return {k: row[k] for k in _SIM_KEYS if k in keys}
+def _hardware_score(metrics: dict[str, Any], row: sqlite3.Row) -> float:
+    total = 0.0
+    matched = 0.0
+    for field in _HARDWARE_KEYS:
+        weight = _FIELD_WEIGHTS[field]
+        left = _norm(metrics.get(field))
+        try:
+            right = _norm(row[field])
+        except IndexError:
+            right = None
+        if left is None and right is None:
+            continue
+        total += weight
+        if left is not None and left == right:
+            matched += weight
+    return matched / total if total else 0.0
+
+
+def _passes_link_gate(metrics: dict[str, Any], row: sqlite3.Row) -> bool:
+    total = _weighted_score(metrics, row)
+    hw = _hardware_score(metrics, row)
+    if total < _LINK_SCORE_MIN or hw < _HARDWARE_SCORE_MIN:
+        return False
+    audio = _norm(metrics.get("audio_sig"))
+    if audio:
+        try:
+            stored = _norm(row["audio_sig"])
+        except IndexError:
+            stored = None
+        if stored == audio:
+            return True
+    gpu = _norm(metrics.get("gpu_sig"))
+    math = _norm(metrics.get("math_sig"))
+    try:
+        row_gpu = _norm(row["gpu_sig"])
+        row_math = _norm(row["math_sig"])
+    except IndexError:
+        return False
+    return bool(gpu and math and gpu == row_gpu and math == row_math)
+
+
+def _insert_tuple(
+    metrics: dict[str, Any],
+    cluster: str,
+    exact: str,
+    bucket: str,
+    blob: str,
+) -> tuple:
+    return (
+        cluster,
+        exact,
+        bucket,
+        blob,
+        metrics.get("platform"),
+        metrics.get("screen_res"),
+        metrics.get("color_depth"),
+        metrics.get("audio_sig"),
+        metrics.get("gpu_sig"),
+        metrics.get("math_sig"),
+        metrics.get("feature_sig"),
+        metrics.get("vendor"),
+        metrics.get("max_touch_points"),
+        metrics.get("vendor_flavors_sig"),
+        metrics.get("fonts_sig"),
+        metrics.get("screen_frame_sig"),
+        metrics.get("languages"),
+        metrics.get("timezone"),
+        metrics.get("device_memory"),
+        metrics.get("hardware_concurrency"),
+        metrics.get("plugins_count"),
+        metrics.get("color_gamut"),
+        metrics.get("canvas_geometry"),
+        metrics.get("os_cpu"),
+        metrics.get("font_preferences"),
+    )
 
 
 def _fetch_candidates(
-    cursor: sqlite3.Cursor,
-    anchor_fp: str,
-    platform: str | None,
+    cursor: sqlite3.Cursor, metrics: dict[str, Any], bucket: str
 ) -> list[sqlite3.Row]:
-    if anchor_fp:
+    audio = metrics.get("audio_sig")
+    if audio:
         cursor.execute(
-            "SELECT " + _COLS + " FROM fingerprints "
-            "WHERE anchor_fingerprint = ? "
-            "ORDER BY last_seen DESC LIMIT 500",
-            (anchor_fp,),
+            _SELECT_DEVICE_ROWS + " WHERE audio_sig = ? ORDER BY seen_at DESC LIMIT ?",
+            (str(audio), _MAX_AUDIO_ROWS),
         )
         rows = cursor.fetchall()
         if rows:
             return rows
 
-    if platform:
+    cursor.execute(
+        _SELECT_DEVICE_ROWS + " WHERE bucket_tag = ? ORDER BY seen_at DESC LIMIT ?",
+        (bucket, _MAX_BUCKET_ROWS),
+    )
+    rows = cursor.fetchall()
+    if rows:
+        return rows
+
+    gpu, plat = metrics.get("gpu_sig"), metrics.get("platform")
+    if gpu and plat:
         cursor.execute(
-            "SELECT " + _COLS + " FROM fingerprints "
-            "WHERE platform = ? "
-            "ORDER BY last_seen DESC LIMIT 500",
-            (str(platform),),
+            _SELECT_DEVICE_ROWS
+            + " WHERE gpu_sig = ? AND platform = ? ORDER BY seen_at DESC LIMIT ?",
+            (str(gpu), str(plat), _MAX_BUCKET_ROWS),
         )
         return cursor.fetchall()
-
-    cursor.execute(
-        "SELECT " + _COLS + " FROM fingerprints "
-        "ORDER BY last_seen DESC LIMIT 500",
-    )
-    return cursor.fetchall()
+    return []
 
 
-def _score_candidates(
+def _best_clusters(
+    metrics: dict[str, Any],
     candidates: list[sqlite3.Row],
-    incoming: dict[str, Any],
-) -> list[tuple[float, sqlite3.Row]]:
-    scored: list[tuple[float, sqlite3.Row]] = []
+) -> dict[str, tuple[float, float, sqlite3.Row]]:
+    best: dict[str, tuple[float, float, sqlite3.Row]] = {}
     for row in candidates:
-        cand = _row_dict(row)
-        score, total, hm = _similarity(cand, incoming)
-        if total < MIN_COMPARABLE or hm > MAX_HARD_MISS:
+        if not _passes_link_gate(metrics, row):
             continue
-        if score >= SINGLE_THRESHOLD:
-            scored.append((score, row))
-    scored.sort(reverse=True, key=lambda x: x[0])
-    return scored
+        total = _weighted_score(metrics, row)
+        hw = _hardware_score(metrics, row)
+        cid = row["cluster_id"]
+        prev = best.get(cid)
+        if prev is None or total > prev[0]:
+            best[cid] = (total, hw, row)
+    return best
 
 
-def _pick_unambiguous(
-    scored: list[tuple[float, sqlite3.Row]],
-    incoming: dict[str, Any] | None = None,
-) -> sqlite3.Row | None:
-    if not scored:
+def _resolve_cluster_winner(
+    metrics: dict[str, Any],
+    ordered: list[tuple[str, tuple[float, float, sqlite3.Row]]],
+) -> str | None:
+    winner, (top_score, _, _) = ordered[0]
+    if len(ordered) == 1:
+        return winner
+    if top_score - ordered[1][1][0] >= _MARGIN_MIN:
+        return winner
+    audio = _norm(metrics.get("audio_sig"))
+    if not audio:
         return None
-
-    groups: dict[str, list[tuple[float, Any]]] = {}
-    for score, row in scored:
-        fp = row["fingerprint"]
-        if fp not in groups:
-            groups[fp] = []
-        groups[fp].append((score, row))
-
-    if len(groups) == 1:
-        return scored[0][1]
-
-    ranked = sorted(
-        groups.items(),
-        key=lambda g: (len(g[1]), g[1][0][0]),
-        reverse=True,
-    )
-    best_grp = ranked[0][1]
-    second_grp = ranked[1][1]
-
-    if len(best_grp) > len(second_grp):
-        return best_grp[0][1]
-
-    margin = best_grp[0][0] - second_grp[0][0]
-    if margin >= AMBIGUITY_MARGIN:
-        return best_grp[0][1]
-
-    return _audio_tiebreak(ranked, incoming)
-
-
-def _audio_tiebreak(
-    ranked: list[tuple[str, list[tuple[float, Any]]]],
-    incoming: dict[str, Any] | None,
-) -> sqlite3.Row | None:
-    if not incoming:
-        return None
-    i_audio = incoming.get("audio_hash")
-    if not i_audio:
-        return None
-    matches = []
-    for _fp, entries in ranked:
-        for _sc, row in entries:
-            r_audio = row["audio_hash"] if "audio_hash" in row.keys() else ""
-            if str(r_audio or "") == str(i_audio):
-                matches.append(entries[0][1])
-                break
-    if len(matches) == 1:
-        return matches[0]
+    for cid, (_, _, row) in ordered:
+        try:
+            stored = _norm(row["audio_sig"])
+        except IndexError:
+            stored = None
+        if stored == audio:
+            return cid
     return None
 
 
-def _fallback_by_screen(
-    cursor: sqlite3.Cursor,
-    incoming: dict[str, Any],
-) -> sqlite3.Row | None:
-    touch = incoming.get("max_touch_points")
-    if touch is not None and int(touch) > 2:
+def _pick_cluster(cursor: sqlite3.Cursor, metrics: dict[str, Any], bucket: str) -> str | None:
+    candidates = _fetch_candidates(cursor, metrics, bucket)
+    if not candidates:
         return None
-    screen = incoming.get("screen_resolution")
-    if not screen:
+    best = _best_clusters(metrics, candidates)
+    if not best:
         return None
-    cursor.execute(
-        "SELECT DISTINCT fingerprint FROM fingerprints "
-        "WHERE screen_resolution = ?",
-        (str(screen),),
-    )
-    ids = cursor.fetchall()
-    if len(ids) != 1:
-        return None
-    cursor.execute(
-        "SELECT " + _COLS + " FROM fingerprints "
-        "WHERE fingerprint = ? "
-        "ORDER BY last_seen DESC LIMIT 1",
-        (ids[0]["fingerprint"],),
-    )
-    return cursor.fetchone()
+    ordered = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
+    return _resolve_cluster_winner(metrics, ordered)
 
 
-def _resolve_by_count(
-    cursor: sqlite3.Cursor,
-    scored: list[tuple[float, sqlite3.Row]],
-) -> sqlite3.Row | None:
-    fps = {row["fingerprint"] for _, row in scored}
-    if len(fps) < 2:
-        return None
-    counts: dict[str, int] = {}
-    for fp in fps:
-        cursor.execute(
-            "SELECT COUNT(*) FROM fingerprints "
-            "WHERE fingerprint = ?",
-            (fp,),
+class FingerprintMatcher:
+    """Tiered hardware-first linker: stable core hash, then weighted strand match."""
+
+    def __init__(self, db: sqlite3.Connection, metrics: dict[str, Any]) -> None:
+        self.db = db
+        self.cur = db.cursor()
+        self.metrics = metrics
+        core = _core_metrics(metrics)
+        self.core = core
+        self.exact_sig = hash_keys(core, _IDENTITY_KEYS, _CORE_LEN)
+        self.bucket_tag = hash_keys(core, _BUCKET_KEYS, _BUCKET_LEN)
+        self.strand_json = json.dumps(sorted(_strand_tokens(core)), separators=(",", ":"))
+
+    def run(self) -> dict[str, Any]:
+        hit = self._find_exact_row()
+        if hit is not None:
+            self._refresh_seen(hit["rec_id"])
+            return {
+                "fingerprint": hit["cluster_id"],
+                "is_new": False,
+                "id": hit["rec_id"],
+                "created_at": hit["first_at"],
+            }
+
+        linked = _pick_cluster(self.cur, self.core, self.bucket_tag)
+        if linked is not None:
+            row_id = self._store_row(linked)
+            return {"fingerprint": linked, "is_new": False, "id": row_id}
+
+        fresh = hash_keys(self.core, _IDENTITY_KEYS, _CLUSTER_LEN)
+        row_id = self._store_row(fresh)
+        return {"fingerprint": fresh, "is_new": True, "id": row_id}
+
+    def _find_exact_row(self) -> sqlite3.Row | None:
+        self.cur.execute(
+            _SELECT_DEVICE_ROWS + " WHERE exact_sig = ? ORDER BY seen_at DESC LIMIT 1",
+            (self.exact_sig,),
         )
-        counts[fp] = cursor.fetchone()[0]
-    best_fp = max(counts, key=counts.get)
-    vals = list(counts.values())
-    if vals.count(counts[best_fp]) > 1:
-        return None
-    for _, row in scored:
-        if row["fingerprint"] == best_fp:
-            return row
-    return None
+        return self.cur.fetchone()
 
+    def _refresh_seen(self, rec_id: int) -> None:
+        self.cur.execute(
+            "UPDATE device_signatures SET seen_at = CURRENT_TIMESTAMP WHERE rec_id = ?",
+            (rec_id,),
+        )
+        self.db.commit()
 
-def _find_best(
-    cursor: sqlite3.Cursor,
-    incoming: dict[str, Any],
-    anchor_fp: str,
-) -> sqlite3.Row | None:
-    candidates = _fetch_candidates(
-        cursor, anchor_fp, incoming.get("platform"),
-    )
-    scored = _score_candidates(candidates, incoming)
-    result = _pick_unambiguous(scored, incoming)
-    if result:
-        return result
-    if scored:
-        result = _resolve_by_count(cursor, scored)
-        if result:
-            return result
-    return _fallback_by_screen(cursor, incoming)
-
-
-def _build_params(
-    fp: str,
-    strict: str,
-    anchor: str,
-    p: dict[str, Any],
-) -> tuple:
-    return (
-        fp, strict, anchor,
-        p.get("architecture"), p.get("audio_hash"),
-        p.get("canvas_geometry"), p.get("canvas_text"),
-        p.get("canvas_winding"), p.get("color_depth"),
-        p.get("color_gamut"), p.get("contrast"),
-        p.get("cookies_enabled"), p.get("cpu_class"),
-        p.get("device_memory"), p.get("fonts"),
-        p.get("font_preferences"), p.get("forced_colors"),
-        p.get("hardware_concurrency"), p.get("hdr"),
-        p.get("indexed_db"), p.get("inverted_colors"),
-        p.get("languages"), p.get("local_storage"),
-        p.get("math_signature"), p.get("monochrome"),
-        p.get("open_database"), p.get("os_cpu"),
-        p.get("pdf_viewer_enabled"), p.get("platform"),
-        p.get("plugins_count"), p.get("reduced_motion"),
-        p.get("screen_frame"), p.get("screen_resolution"),
-        p.get("session_storage"), p.get("timezone"),
-        p.get("max_touch_points"), p.get("vendor"),
-        p.get("vendor_flavors"), p.get("gpu_renderer"),
-        p.get("gpu_vendor"), p.get("browser_name"),
-        p.get("browser_version"), p.get("features_hash"),
-        p.get("resistance_engine"),
-    )
-
-
-def _insert_row(
-    cursor: sqlite3.Cursor,
-    fp: str,
-    strict: str,
-    anchor: str,
-    payload: dict[str, Any],
-) -> int:
-    params = _build_params(fp, strict, anchor, payload)
-    cursor.execute(_INSERT_SQL, params)
-    return cursor.lastrowid
+    def _store_row(self, cluster: str) -> int:
+        self.cur.execute(
+            _INSERT_DEVICE_ROW,
+            _insert_tuple(
+                self.metrics,
+                cluster,
+                self.exact_sig,
+                self.bucket_tag,
+                self.strand_json,
+            ),
+        )
+        self.db.commit()
+        return self.cur.lastrowid
 
 
 def generate_and_link(
-    payload: dict[str, Any], db_conn: sqlite3.Connection
+    payload: dict[str, Any],
+    db_conn: sqlite3.Connection,
 ) -> dict[str, Any]:
-    full_fp = hash_payload(payload)
-    anchor_fp = hash_keys(payload, ANCHOR_KEYS)
-    cursor = db_conn.cursor()
-
-    cursor.execute(
-        "SELECT id, fingerprint, created_at, last_seen "
-        "FROM fingerprints WHERE strict_fingerprint = ?",
-        (full_fp,),
-    )
-    exact = cursor.fetchone()
-
-    if exact:
-        cursor.execute(
-            "UPDATE fingerprints "
-            "SET last_seen = CURRENT_TIMESTAMP "
-            "WHERE id = ?",
-            (exact["id"],),
-        )
-        db_conn.commit()
-        return {
-            "fingerprint": exact["fingerprint"],
-            "is_new": False,
-            "id": exact["id"],
-            "created_at": exact["created_at"],
-        }
-
-    incoming = {k: payload.get(k) for k in _SIM_KEYS}
-    matched = _find_best(cursor, incoming, anchor_fp)
-
-    if matched:
-        row_id = _insert_row(
-            cursor, matched["fingerprint"],
-            full_fp, anchor_fp, payload,
-        )
-        db_conn.commit()
-        return {
-            "fingerprint": matched["fingerprint"],
-            "is_new": False,
-            "id": row_id,
-            "created_at": matched["created_at"],
-        }
-
-    row_id = _insert_row(
-        cursor, full_fp, full_fp, anchor_fp, payload,
-    )
-    db_conn.commit()
-    return {
-        "fingerprint": full_fp,
-        "is_new": True,
-        "id": row_id,
-    }
+    return FingerprintMatcher(db_conn, payload).run()
 
 
-__all__ = ["generate_and_link"]
+__all__ = ["generate_and_link", "FingerprintMatcher"]
